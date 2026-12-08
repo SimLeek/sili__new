@@ -245,6 +245,34 @@ def tanh(a: Tensor) -> Tensor:
     return out
 
 
+def sigmoid(a: Tensor) -> Tensor:
+    """1 / (1 + exp(-x)), computed without overflow on either side; d/dx = s (1 - s). Used for the
+    energy KL's soft active count (sili/energy.py, soft_active)."""
+    x = np.asarray(a.data, dtype=np.float32)
+    z = np.exp(-np.abs(x))
+    s = np.where(x >= 0, 1.0 / (1.0 + z), z / (1.0 + z)).astype(np.float32)
+    out = Tensor(s, (a,), "sigmoid", a.backend)
+
+    def _bwd():
+        _acc(a, s * (1.0 - s) * np.asarray(out.grad, dtype=np.float32))
+
+    out._backward = _bwd
+    return out
+
+
+def clamp(a: Tensor, lo: float, hi: float) -> Tensor:
+    """min(max(x, lo), hi); gradient 1 inside [lo, hi], 0 outside (as torch.clamp)."""
+    x = np.asarray(a.data, dtype=np.float32)
+    out = Tensor(np.clip(x, lo, hi).astype(np.float32), (a,), "clamp", a.backend)
+    inside = ((x >= lo) & (x <= hi)).astype(np.float32)
+
+    def _bwd():
+        _acc(a, inside * np.asarray(out.grad, dtype=np.float32))
+
+    out._backward = _bwd
+    return out
+
+
 def exp(a: Tensor) -> Tensor:
     """d(exp(x))/dx = exp(x) -- standard use is the log-sigma -> sigma
     positivity trick (train an unconstrained log_sigma parameter,

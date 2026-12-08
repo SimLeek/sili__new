@@ -8,14 +8,104 @@ docs/research/energy.rst for the design-tradeoff research narrative.
 
 Not to be confused with csr.hpp's top_k_csr_nucleus "energy" (signal
 magnitude, sum-of-squares) -- this is a per-neuron homeostatic state,
-anti-correlated with recent activity."""
+anti-correlated with recent activity.
+
+Defaults measured in sili_quartz (docs/research/energy.rst: soft_kl, unit_kl, fire_wake_gradient,
+reactivity_times_tokens): EnergyDynamics uses the soft-count population and per-unit KLs with a
+gradient, a wake gradient of 1e-2, and checks reactivity x tokens. kl_mode="count",
+unit_precision=0, fire_wake_gradient=None, reactivity_limit=None give the earlier behavior."""
 
 from __future__ import annotations
+
+import warnings
 
 import numpy as np
 
 from sili.module import Module
-from sili.tensor import Tensor, gather
+from sili.tensor import Tensor, clamp, gather, log, reshape, sigmoid
+
+# Defaults measured in sili_quartz (docs/research/energy.rst: reactivity_times_tokens, fire_wake_gradient)
+
+# The setpoint error is a SUM over a call's tokens, the task loss usually a mean, so its pull grows as
+# reactivity x tokens. Duplicates sim: best codes at ~0.02-0.03, collapse above ~0.3 at T = 64, 256,
+# 1024. check_reactivity warns above WARN and raises above MAX.
+REACTIVITY_TOKENS_GOOD = 0.03
+REACTIVITY_TOKENS_WARN = 0.1
+REACTIVITY_TOKENS_MAX = 1.0
+# fire_wake_gradient default: a fired neuron outputs a constant, so firing alone teaches it nothing.
+# 1e-2 steadied training at a 30x lr and was neutral at the normal lr; 1e-3 was worse.
+WAKE_GRADIENT = 1e-2
+
+
+def check_reactivity(
+    reactivity: float,
+    tokens: int,
+    limit: float | None = REACTIVITY_TOKENS_MAX,
+    where: str = "energy",
+    warn: bool = True,
+) -> float:
+    """reactivity x tokens for one call; warns above REACTIVITY_TOKENS_WARN, raises ValueError above
+    limit (None = no limit, for ablations). Returns it."""
+    rt = float(reactivity) * int(tokens)
+    if limit is not None and rt > limit:
+        raise ValueError(
+            f"{where}: reactivity {reactivity:g} x {tokens} tokens = {rt:.3g} > {limit:g}; the setpoint error "
+            f"collapsed the code above ~0.3 (docs/research/energy.rst, reactivity_times_tokens). Use "
+            f"~{REACTIVITY_TOKENS_GOOD / max(int(tokens), 1):.2g} for {tokens} tokens, or limit None."
+        )
+    if warn and rt > REACTIVITY_TOKENS_WARN:
+        warnings.warn(
+            f"{where}: reactivity x tokens = {rt:.3g} (> {REACTIVITY_TOKENS_WARN}); degraded from "
+            f"~0.03, collapsed between 0.2 and 1.0 (docs/research/energy.rst)",
+            stacklevel=3,
+        )
+    return rt
+
+
+def kl_bernoulli(r: Tensor, d: float) -> Tensor:
+    """KL(Bernoulli(r) || Bernoulli(d)) elementwise, r clamped to (1e-5, 1 - 1e-5)."""
+    r = clamp(r, 1e-5, 1.0 - 1e-5)
+    return r * log(r * (1.0 / d)) + (1.0 - r) * log((1.0 - r) * (1.0 / (1.0 - d)))
+
+
+def soft_active(x: Tensor, threshold: float = 0.1, width: float = 0.05) -> Tensor:
+    """Differentiable 'is active': sigmoid((x - threshold) / width). Energy passes |h| (a silent unit
+    sits at 0) with width = threshold / 5, so a silent unit counts 0.007."""
+    return sigmoid((x - threshold) * (1.0 / width))
+
+
+def _masked_mean(act: Tensor, mask: np.ndarray | None, axis: int) -> tuple[Tensor, np.ndarray]:
+    rows, cols = act.shape
+    if mask is None:
+        return act.sum(axis) * (1.0 / act.shape[axis]), np.ones(cols if axis == 0 else rows, dtype=bool)
+    m = mask.astype(np.float32)
+    cnt = m.sum(axis)
+    return (act * m).sum(axis) * (1.0 / np.maximum(cnt, 1.0)).astype(np.float32), cnt > 0
+
+
+def population_kl(act: Tensor, density: float, mask: np.ndarray | None = None) -> Tensor:
+    """act: (rows = tokens, units). Per token, the share of active units vs density; mean over tokens.
+    mask (bool, same shape): units that count (stale ones); rows with none are skipped."""
+    share, ok = _masked_mean(act, mask, 1)
+    idx = np.where(ok)[0]
+    if len(idx) == 0:
+        return act.sum() * 0.0
+    return kl_bernoulli(gather(share, idx), density).sum() * (1.0 / len(idx))
+
+
+def unit_rates(act: Tensor, mask: np.ndarray | None = None) -> tuple[Tensor, np.ndarray]:
+    """Per unit, its rate over this call's rows (tokens); (rates, units with any row)."""
+    return _masked_mean(act, mask, 0)
+
+
+def unit_kl(act: Tensor, density: float, mask: np.ndarray | None = None) -> Tensor:
+    """Per unit, its rate over the tokens vs density; mean over units."""
+    rate, ok = unit_rates(act, mask)
+    idx = np.where(ok)[0]
+    if len(idx) == 0:
+        return act.sum() * 0.0
+    return kl_bernoulli(gather(rate, idx), density).sum() * (1.0 / len(idx))
+
 
 # Core function
 
@@ -40,6 +130,12 @@ def _apply_energy_dynamics(
     wake_gate_steps: int | None = None,
     steps_since_fired: np.ndarray | None = None,
     decay: float = 0.0,
+    kl_mode: str = "count",
+    kl_threshold: float = 0.1,
+    kl_width: float = 0.02,
+    unit_precision: float = 0.0,
+    unit_rate: np.ndarray | None = None,
+    rate_decay: float = 0.01,
 ) -> tuple[Tensor, np.ndarray, Tensor, float, np.ndarray, np.ndarray]:
     """Apply continuous energy dynamics, returning an updated Tensor in
     the autograd graph. See docs/research/energy.rst for the full design
@@ -79,6 +175,12 @@ def _apply_energy_dynamics(
     clamp by chance. Requires ``drive > 2*decay`` (asserted in
     ``EnergyDynamics.__init__``). See
     ``apply_energy_dynamics.decay_mean_reversion``.
+    kl_mode : "count" (the function's default: precision * KL(hard active share), a value with no
+    gradient) or "soft" (EnergyDynamics' default: the population and per-unit KLs on a soft active
+    count, with a gradient; ``apply_energy_dynamics.soft_kl``). kl_threshold, kl_width : the soft
+    count's sigmoid. unit_precision : per-unit rate KL strength (``apply_energy_dynamics.unit_kl``).
+    unit_rate : caller-owned per-unit running rate (last dim of h), updated in place for logging.
+    rate_decay : its EMA rate.
 
     Returns
     -------
@@ -208,8 +310,49 @@ def _apply_energy_dynamics(
     )
     actual_p = float(n_active / n_stale) if n_stale > 0 else 0.0
 
-    rho = float(np.clip(actual_p, 1e-5, 1.0 - 1e-5))
-    kl_val = float(precision * (rho * np.log(rho / density) + (1.0 - rho) * np.log((1.0 - rho) / (1.0 - density))))
+    d_units = original_shape[-1] if len(original_shape) > 0 else 1
+    const_on = np.zeros(n, dtype=dtype)  # fired and held-shut-off kept entries count as active (constant)
+    if len(kept_fire) > 0:
+        const_on[kept_fire] = 1.0
+    if len(shutoff_in_kept) > 0:
+        const_on[shutoff_in_kept] = (np.abs(const_np[shutoff_in_kept]) > activation_threshold).astype(dtype)
+    if kl_mode == "count":
+        rho = float(np.clip(actual_p, 1e-5, 1.0 - 1e-5))
+        kl_val = float(precision * (rho * np.log(rho / density) + (1.0 - rho) * np.log((1.0 - rho) / (1.0 - density))))
+        if unit_precision > 0.0 and unit_rate is not None:
+            fired_np = np.zeros(n, dtype=dtype)
+            fired_np[normal_kept] = 1.0
+            fired_np += const_on
+            r = unit_rate.reshape(-1)
+            rate_now = fired_np.reshape(-1, d_units).mean(0)
+            r *= 1.0 - rate_decay
+            r += rate_decay * rate_now
+            rc = np.clip(r, 1e-5, 1.0 - 1e-5)
+            kl_val += float(
+                unit_precision * np.mean(rc * np.log(rc / density) + (1 - rc) * np.log((1 - rc) / (1 - density)))
+            )
+    elif kl_mode == "soft":
+        # Population (per token) and per-unit (per unit, over the call's tokens) KL on a soft count:
+        # the gate stays hard; a normally kept unit counts soft_active(|h|); fired / held units count 1
+        # (their output is a constant). Rows = tokens (all leading dims), units = the last dim; only
+        # stale units count. ``apply_energy_dynamics.soft_kl``.
+        kl_val = 0.0
+        if precision > 0.0 or (unit_precision > 0.0 and unit_rate is not None):
+            gate_kept = np.zeros(n, dtype=dtype)
+            gate_kept[normal_kept] = 1.0
+            act_flat = soft_active(abs(reshape(h, (n,))), kl_threshold, kl_width) * gate_kept + const_on
+            act = reshape(act_flat, (n // d_units, d_units))
+            mask = None if wake_gate_steps is None else stale.reshape(n // d_units, d_units)
+            if precision > 0.0:
+                kl_val = population_kl(act, density, mask) * precision
+            if unit_precision > 0.0 and unit_rate is not None:
+                kl_val = unit_kl(act, density, mask) * unit_precision + kl_val
+                rate, ok = unit_rates(act, mask)
+                r = unit_rate.reshape(-1)
+                rd = np.asarray(rate.data, dtype=dtype)
+                r[ok] = r[ok] * (1.0 - rate_decay) + rate_decay * rd[ok]
+    else:
+        raise ValueError(f"kl_mode must be 'count' or 'soft', got {kl_mode!r}")
 
     # Loss tensor uses h directly (linear surrogate), not |h| -- removes
     # the sign(h) factor that kills gradients at zero init. Restricted to
@@ -295,12 +438,18 @@ class EnergyDynamics(Module):
         p: float = 0.05,
         fire_reset_to_zero: bool = False,
         fire_cost: float | None = None,
-        fire_wake_gradient: float | None = None,
+        fire_wake_gradient: float | None = WAKE_GRADIENT,
         wake_seed: int = 0,
         rng: np.random.Generator | None = None,
         wake_gate_steps: int | None = None,
         stagger_wake_init: bool = False,
         decay: float = 0.0,
+        kl_mode: str = "soft",
+        kl_threshold: float = 0.1,
+        kl_width: float = 0.02,
+        unit_precision: float | None = None,
+        rate_decay: float = 0.01,
+        reactivity_limit: float | None = REACTIVITY_TOKENS_MAX,
     ):
         """Same parameters as _apply_energy_dynamics (drive=delta,
         activation_cost=gamma, precision=lambda_kl, density=beta,
@@ -352,6 +501,19 @@ class EnergyDynamics(Module):
         self.wake_gate_steps = None if wake_gate_steps is None else int(wake_gate_steps)
         self.stagger_wake_init = bool(stagger_wake_init)
         self.decay = float(decay)
+        # KL priors (docs/research/energy.rst: apply_energy_dynamics.soft_kl / unit_kl). unit_precision
+        # None = the same as precision (both KLs, the measured setting); 0 = population only.
+        assert kl_mode in ("soft", "count"), "kl_mode must be 'soft' or 'count'"
+        assert kl_width > 0.0 and 0.0 < rate_decay <= 1.0
+        self.kl_mode = kl_mode
+        self.kl_threshold, self.kl_width = float(kl_threshold), float(kl_width)
+        self.unit_precision = self.precision if unit_precision is None else float(unit_precision)
+        assert self.unit_precision >= 0.0
+        self.rate_decay = float(rate_decay)
+        self.unit_rate: np.ndarray | None = None  # per unit (last dim) running rate, for logging
+        # reactivity x tokens per call above this raises, above REACTIVITY_TOKENS_WARN warns once
+        self.reactivity_limit = reactivity_limit
+        self._reactivity_warned = False
 
         # Running state -- numpy, not a Tensor, not a learned parameter
         self.energy: np.ndarray | None = None
@@ -416,6 +578,15 @@ class EnergyDynamics(Module):
             self._wake_sign = np.random.RandomState(self.wake_seed).choice([-1.0, 1.0], size=n).astype(np.float32)
 
         density = self.density if density_override is None else float(density_override)
+        units = h.shape[-1] if len(h.shape) > 0 else 1
+        if self.reactivity > 0.0:
+            tokens = int(np.prod(h.shape)) // units
+            check_reactivity(
+                self.reactivity, tokens, self.reactivity_limit, "EnergyDynamics", warn=not self._reactivity_warned
+            )
+            self._reactivity_warned = self._reactivity_warned or self.reactivity * tokens > REACTIVITY_TOKENS_WARN
+        if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
+            self.unit_rate = np.full((units,), density, dtype=np.float32)  # start at the target
 
         (h_out, self.energy, self.aux_loss, self.actual_p, self.kept_indices, self.steps_since_fired) = (
             _apply_energy_dynamics(
@@ -438,6 +609,12 @@ class EnergyDynamics(Module):
                 self.wake_gate_steps,
                 self.steps_since_fired,
                 self.decay,
+                self.kl_mode,
+                self.kl_threshold,
+                self.kl_width,
+                self.unit_precision,
+                self.unit_rate,
+                self.rate_decay,
             )
         )
         return h_out, self.aux_loss, self.actual_p

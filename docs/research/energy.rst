@@ -129,6 +129,19 @@ pushed the same direction every time. ``EnergyDynamics.forward``
 derives this once from a fixed seed (``wake_seed``) and reuses it;
 direct callers of ``_apply_energy_dynamics`` must supply their own.
 
+Default 1e-2 in ``EnergyDynamics`` (``WAKE_GRADIENT``); the function's default stays None. A fired neuron outputs a constant, so without this, firing changes the output but teaches
+the neuron's weights nothing. Measured in sili_quartz's toy autoencoder, behind SiLU
+(`capacity, section 4 <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-08-capacity.md>`_):
+
+- at a 30x learning rate it made full energy the most stable arm (fvu 0.224, sd 0.010, against
+  0.513, sd 0.269 without);
+
+- at the normal rate it was within +-0.002;
+
+- 1e-3 was worse than either.
+
+Behind a ReLU it cannot help: a dead ReLU passes no gradient back to its weights.
+
 .. _apply_energy_dynamics.rng_seeding_bug:
 
 Real bug: the exploration noise draw had no seeding path at all
@@ -477,3 +490,106 @@ once? Run two instances side by side at different alphas (e.g.
 ``alpha=0.2`` "fast" + ``alpha=0.02`` "slow") rather than looking for a
 single-instance dual-timescale mode -- composition over a wider
 single-class API, keeping each instance's semantics simple.
+
+
+.. _apply_energy_dynamics.soft_kl:
+
+Soft-count KL priors, with a gradient (``kl_mode``)
+-----------------------------------------------------
+
+*ID:* ``apply_energy_dynamics.soft_kl``
+
+``kl_mode="count"`` (the function's default, the old behavior) computes ``precision *
+KL(hard active share || density)`` from a count. It is a logged number with no gradient.
+``kl_mode="soft"`` (``EnergyDynamics``' default) replaces the count with a soft one:
+
+- the gate stays hard, since which units are kept is energy's decision;
+
+- a normally kept unit counts ``soft_active(|h|) = sigmoid((|h| - kl_threshold) / kl_width)``;
+
+- fired and held-shut-off units count 1, since their output is a constant.
+
+Two KLs are then computed on the soft count, both with a gradient:
+
+- population: per token, the active share against ``density``, averaged over tokens;
+
+- per unit: each unit's rate over the call's tokens against ``density``
+  (``apply_energy_dynamics.unit_kl``).
+
+Rows are all leading dims of ``h`` (tokens) and units are the last dim; only stale units count.
+``kl_width = kl_threshold / 5`` so a silent unit counts 0.007. The helpers ``kl_bernoulli``,
+``soft_active``, ``population_kl`` and ``unit_kl`` match sili_quartz's ``energy.py`` formula for
+formula (sili_quartz's duplicates sim imports its copy).
+
+Each prior catches duplicate neurons the other cannot see (`bend_proofs/kl_duplicates
+<https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/bend_proofs/kl_duplicates/README.md>`_):
+
+- co-firing copies swing the per-token count (population);
+
+- copies of a frequent feature both sit above density (per unit).
+
+Under stochastic training, planted duplicates die out with either prior (0-5% survive with both,
+38-59% without; `results <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-06-kl-duplicates-sim.md>`_). They still do
+inside the energy system (`energy arm <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-07-kl-energy-arm.md>`_).
+
+Cost: where a plain layer wastes no units, the priors cost capacity (effective size 0.74-0.80 at
+density 0.25, 0.5-0.65 at density 0.1). Where it loses units (a high learning rate), per-unit KL
+keeps them all, about 12% effectively larger
+(`capacity <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-08-capacity.md>`_). ``density`` is a capacity knob: match the
+data's real activity, not a small fixed number.
+
+.. _apply_energy_dynamics.unit_kl:
+
+Per-unit rate KL (``unit_precision``)
+--------------------------------------
+
+*ID:* ``apply_energy_dynamics.unit_kl``
+
+``EnergyDynamics(unit_precision=None)`` (the default) uses the same strength as ``precision``:
+both KLs, the measured setting. 0 turns it off. The unit's running rate (``unit_rate``, an EMA at
+``rate_decay``) is kept for logging. The gradient uses this call's rate. In ``kl_mode="count"``
+the per-unit term is a logged value from the hard count, like the population one.
+
+.. _apply_energy_dynamics.reactivity_times_tokens:
+
+The setpoint error scales with reactivity x tokens
+----------------------------------------------------
+
+*ID:* ``apply_energy_dynamics.reactivity_times_tokens``
+
+``energy_loss`` is a sum over the call's entries, and a task loss is usually a mean. So its pull
+against the task grows as ``reactivity x tokens`` (rows of ``h``). In sili_quartz's duplicates sim
+(`setpoint vs KL <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-08-setpoint-vs-kl.md>`_):
+
+- the best codes sat at ~0.02-0.03;
+
+- reconstruction degraded from ~0.03;
+
+- the code collapsed between 0.2 and 1.0;
+
+- this held at 64, 256 and 1024 tokens per step, any decay / cost (energy sits clipped), and with
+  the number of units barely mattering.
+
+``check_reactivity`` (called by ``EnergyDynamics.forward``) warns above 0.1 and raises above
+``reactivity_limit`` (default 1.0; None turns it off for ablations).
+
+Roles (user, 2026-12-08): the setpoint error, with forced fire and shut-off, extinguishes
+pathological attractors and boosts never-firing neurons. The KL priors stop neurons sharing one
+activation or meaning. They are separate general problems, so both are needed. In the sim (behind
+SiLU, `capacity, section 4 <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-08-capacity.md>`_):
+
+- every arm that stayed stable at a 30x learning rate had the setpoint;
+
+- the KL arms without it did worse than plain;
+
+- fire / shut-off without the setpoint diverged.
+
+Proven sign results for a duplicate pair (`bend_proofs/setpoint_vs_kl
+<https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/bend_proofs/setpoint_vs_kl/README.md>`_):
+
+- the setpoint pulls the pair toward equal shares, and the setpoint value cancels;
+
+- the per-unit KL keeps a duplicate over a silent spare below a crossover rate.
+
+In training, pairs separate by reassignment with both units still on, so the two do not fight in
+practice.
