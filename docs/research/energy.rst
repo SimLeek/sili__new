@@ -550,15 +550,18 @@ both KLs, the measured setting. 0 turns it off. The unit's running rate (``unit_
 ``rate_decay``) is kept for logging. The gradient uses this call's rate. In ``kl_mode="count"``
 the per-unit term is a logged value from the hard count, like the population one.
 
-.. _apply_energy_dynamics.reactivity_times_tokens:
+.. _apply_energy_dynamics.reactivity_per_token:
 
-The setpoint error scales with reactivity x tokens
-----------------------------------------------------
+The setpoint error is per token
+-------------------------------
 
-*ID:* ``apply_energy_dynamics.reactivity_times_tokens``
+*ID:* ``apply_energy_dynamics.reactivity_per_token``
 
-``energy_loss`` is a sum over the call's entries, and a task loss is usually a mean. So its pull
-against the task grows as ``reactivity x tokens`` (rows of ``h``). In sili_quartz's duplicates sim
+``energy_loss`` is summed over units and averaged over the call's tokens (rows of ``h``), so one
+``reactivity`` means the same pull against a mean task loss at any window length (sili_quartz PR #8
+review, 2026-12-08). Until then it was a sum over tokens, so its pull grew as ``reactivity x
+tokens``; that product is today's ``reactivity``, and a one-token call (sili's usual loop) is
+unchanged. Default ``REACTIVITY_DEFAULT = 0.03``. In sili_quartz's duplicates sim
 (`setpoint vs KL <https://github.com/SimLeek/sili_quartz/blob/research/energy-controller/docs/results/2026-12-08-setpoint-vs-kl.md>`_):
 
 - the best codes sat at ~0.02-0.03;
@@ -571,7 +574,7 @@ against the task grows as ``reactivity x tokens`` (rows of ``h``). In sili_quart
   the number of units barely mattering.
 
 ``check_reactivity`` (called by ``EnergyDynamics.forward``) warns above 0.1 and raises above
-``reactivity_limit`` (default 1.0; None turns it off for ablations).
+``reactivity_limit`` (default 1.0; None turns it off for ablations), on the per-token value.
 
 Roles (user, 2026-12-08): the setpoint error, with forced fire and shut-off, extinguishes
 pathological attractors and boosts never-firing neurons. The KL priors stop neurons sharing one

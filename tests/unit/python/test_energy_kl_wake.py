@@ -1,6 +1,6 @@
-"""The energy changes measured in sili_quartz (docs/research/energy.rst: soft_kl, unit_kl, fire_wake_gradient, reactivity_times_tokens):
+"""The energy changes measured in sili_quartz (docs/research/energy.rst: soft_kl, unit_kl, fire_wake_gradient, reactivity_per_token):
 the soft-count KL priors (population and per-unit) with a gradient, the wake gradient on by default,
-and the reactivity x tokens check."""
+and the per-token setpoint error and its check."""
 
 import warnings
 
@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 from sili.energy import (
-    REACTIVITY_TOKENS_MAX,
-    REACTIVITY_TOKENS_WARN,
+    REACTIVITY_DEFAULT,
+    REACTIVITY_MAX,
+    REACTIVITY_WARN,
     WAKE_GRADIENT,
     EnergyDynamics,
     check_reactivity,
@@ -93,19 +94,32 @@ def test_wake_gradient_is_on_by_default_and_reaches_fired_neurons():
     assert np.allclose(out.data, 2.0) and np.allclose(np.abs(h.grad), WAKE_GRADIENT)
 
 
-def test_check_reactivity_scales_with_tokens():
+def test_check_reactivity_thresholds():
+    assert REACTIVITY_DEFAULT < REACTIVITY_WARN < REACTIVITY_MAX
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert np.isclose(check_reactivity(1e-4, 256), 0.0256)
+        assert check_reactivity(REACTIVITY_DEFAULT) == REACTIVITY_DEFAULT
     with pytest.warns(UserWarning):
-        check_reactivity(1e-4, 2048)
+        check_reactivity(REACTIVITY_WARN * 1.01)
     with pytest.raises(ValueError):
-        check_reactivity(1e-4, 20_000)
-    assert np.isclose(check_reactivity(1e-4, 20_000, limit=None, warn=False), 2.0)
-    assert REACTIVITY_TOKENS_WARN < REACTIVITY_TOKENS_MAX
+        check_reactivity(REACTIVITY_MAX * 1.01)
+    assert check_reactivity(2.0, limit=None, warn=False) == 2.0
+
+
+def test_setpoint_error_is_per_token():
+    """The same reactivity gives the same total pull on 20 and 2000 tokens (averaged over tokens),
+    and a one-token call is the old sum."""
+    grads = []
+    for t in (20, 2000):
+        ed = EnergyDynamics(**(BASE | {"p": 1.0, "precision": 0.0, "reactivity": 0.03, "exploration": 0.0}))
+        h = _t(np.full((t, 8), 0.5, dtype=np.float32))
+        _, aux, _ = ed(h)
+        aux.backward()
+        grads.append(float(np.abs(h.grad).sum()))
+    assert np.isclose(grads[0], grads[1], rtol=1e-4)
 
 
 def test_energy_dynamics_checks_reactivity_per_call():
     with pytest.raises(ValueError, match="EnergyDynamics"):
-        EnergyDynamics(**(BASE | {"reactivity": 1e-3}))(_t(np.zeros((2000, 8))))
-    EnergyDynamics(**(BASE | {"reactivity": 1e-3, "reactivity_limit": None}))(_t(np.zeros((2000, 8))))
+        EnergyDynamics(**(BASE | {"reactivity": 2.0}))(_t(np.zeros((2000, 8))))
+    EnergyDynamics(**(BASE | {"reactivity": 2.0, "reactivity_limit": None}))(_t(np.zeros((2000, 8))))

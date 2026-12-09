@@ -11,8 +11,8 @@ magnitude, sum-of-squares) -- this is a per-neuron homeostatic state,
 anti-correlated with recent activity.
 
 Defaults measured in sili_quartz (docs/research/energy.rst: soft_kl, unit_kl, fire_wake_gradient,
-reactivity_times_tokens): EnergyDynamics uses the soft-count population and per-unit KLs with a
-gradient, a wake gradient of 1e-2, and checks reactivity x tokens. kl_mode="count",
+reactivity_per_token): EnergyDynamics uses the soft-count population and per-unit KLs with a
+gradient, a wake gradient of 1e-2, and a per-token setpoint error (reactivity, default 0.03). kl_mode="count",
 unit_precision=0, fire_wake_gradient=None, reactivity_limit=None give the earlier behavior."""
 
 from __future__ import annotations
@@ -24,14 +24,17 @@ import numpy as np
 from sili.module import Module
 from sili.tensor import Tensor, clamp, gather, log, reshape, sigmoid
 
-# Defaults measured in sili_quartz (docs/research/energy.rst: reactivity_times_tokens, fire_wake_gradient)
+# Defaults measured in sili_quartz (docs/research/energy.rst: reactivity_per_token, fire_wake_gradient)
 
-# The setpoint error is a SUM over a call's tokens, the task loss usually a mean, so its pull grows as
-# reactivity x tokens. Duplicates sim: best codes at ~0.02-0.03, collapse above ~0.3 at T = 64, 256,
-# 1024. check_reactivity warns above WARN and raises above MAX.
-REACTIVITY_TOKENS_GOOD = 0.03
-REACTIVITY_TOKENS_WARN = 0.1
-REACTIVITY_TOKENS_MAX = 1.0
+# reactivity weights the setpoint error per token: summed over units, averaged over the call's tokens
+# (all leading dims of h), so one value means the same pull at any window length (sili_quartz PR #8
+# review, 2026-12-08; until then a sum over tokens, so the old reactivity x tokens is today's
+# reactivity). A call of one token (sili's usual loop) is unchanged. Duplicates sim: best codes at
+# ~0.02-0.03, collapse above ~0.3 at 64, 256 and 1024 tokens per step. check_reactivity warns above
+# WARN and raises above MAX.
+REACTIVITY_DEFAULT = 0.03
+REACTIVITY_WARN = 0.1
+REACTIVITY_MAX = 1.0
 # fire_wake_gradient default: a fired neuron outputs a constant, so firing alone teaches it nothing.
 # 1e-2 steadied training at a 30x lr and was neutral at the normal lr; 1e-3 was worse.
 WAKE_GRADIENT = 1e-2
@@ -39,27 +42,25 @@ WAKE_GRADIENT = 1e-2
 
 def check_reactivity(
     reactivity: float,
-    tokens: int,
-    limit: float | None = REACTIVITY_TOKENS_MAX,
+    limit: float | None = REACTIVITY_MAX,
     where: str = "energy",
     warn: bool = True,
 ) -> float:
-    """reactivity x tokens for one call; warns above REACTIVITY_TOKENS_WARN, raises ValueError above
-    limit (None = no limit, for ablations). Returns it."""
-    rt = float(reactivity) * int(tokens)
-    if limit is not None and rt > limit:
+    """Warns above REACTIVITY_WARN, raises ValueError above limit (None = no limit, for ablations).
+    Returns the reactivity."""
+    r = float(reactivity)
+    if limit is not None and r > limit:
         raise ValueError(
-            f"{where}: reactivity {reactivity:g} x {tokens} tokens = {rt:.3g} > {limit:g}; the setpoint error "
-            f"collapsed the code above ~0.3 (docs/research/energy.rst, reactivity_times_tokens). Use "
-            f"~{REACTIVITY_TOKENS_GOOD / max(int(tokens), 1):.2g} for {tokens} tokens, or limit None."
+            f"{where}: reactivity {r:g} > {limit:g}; the setpoint error collapsed the code above ~0.3 "
+            f"(docs/research/energy.rst, reactivity_per_token). Use ~{REACTIVITY_DEFAULT}, or limit None."
         )
-    if warn and rt > REACTIVITY_TOKENS_WARN:
+    if warn and r > REACTIVITY_WARN:
         warnings.warn(
-            f"{where}: reactivity x tokens = {rt:.3g} (> {REACTIVITY_TOKENS_WARN}); degraded from "
-            f"~0.03, collapsed between 0.2 and 1.0 (docs/research/energy.rst)",
+            f"{where}: reactivity {r:.3g} (> {REACTIVITY_WARN}); degraded from ~0.03, collapsed between "
+            f"0.2 and 1.0 (docs/research/energy.rst)",
             stacklevel=3,
         )
-    return rt
+    return r
 
 
 def kl_bernoulli(r: Tensor, d: float) -> Tensor:
@@ -120,7 +121,7 @@ def _apply_energy_dynamics(
     exploration: float = 0.001,
     setpoint: float = 1.0,
     activation_threshold: float = 1e-4,
-    reactivity: float = 0.01,
+    reactivity: float = REACTIVITY_DEFAULT,
     p: float = 0.05,
     fire_reset_to_zero: bool = False,
     fire_cost: float | None = None,
@@ -366,7 +367,8 @@ def _apply_energy_dynamics(
         c_stale_t = Tensor(c_stale_np.astype(dtype), backend=h.backend)
         h_stale = gather(h, stale_idx)
         new_energy_t_stale = c_stale_t - activation_cost * abs(h_stale)
-        energy_loss = (reactivity / 2.0) * ((new_energy_t_stale - setpoint) ** 2).sum()
+        tokens = max(int(np.prod(h.shape)) // (h.shape[-1] if len(h.shape) > 0 else 1), 1)
+        energy_loss = (reactivity / 2.0 / tokens) * ((new_energy_t_stale - setpoint) ** 2).sum()  # per token
     else:
         energy_loss = Tensor(np.float32(0.0), backend=h.backend)
     aux_loss = kl_val + energy_loss  # float + Tensor -> Tensor via _coerce
@@ -434,7 +436,7 @@ class EnergyDynamics(Module):
         exploration: float = 0.001,
         setpoint: float = 1.0,
         activation_threshold: float = 1e-4,
-        reactivity: float = 0.01,
+        reactivity: float = REACTIVITY_DEFAULT,
         p: float = 0.05,
         fire_reset_to_zero: bool = False,
         fire_cost: float | None = None,
@@ -449,7 +451,7 @@ class EnergyDynamics(Module):
         kl_width: float = 0.02,
         unit_precision: float | None = None,
         rate_decay: float = 0.01,
-        reactivity_limit: float | None = REACTIVITY_TOKENS_MAX,
+        reactivity_limit: float | None = REACTIVITY_MAX,
     ):
         """Same parameters as _apply_energy_dynamics (drive=delta,
         activation_cost=gamma, precision=lambda_kl, density=beta,
@@ -511,7 +513,7 @@ class EnergyDynamics(Module):
         assert self.unit_precision >= 0.0
         self.rate_decay = float(rate_decay)
         self.unit_rate: np.ndarray | None = None  # per unit (last dim) running rate, for logging
-        # reactivity x tokens per call above this raises, above REACTIVITY_TOKENS_WARN warns once
+        # reactivity above this raises, above REACTIVITY_WARN warns once
         self.reactivity_limit = reactivity_limit
         self._reactivity_warned = False
 
@@ -580,11 +582,8 @@ class EnergyDynamics(Module):
         density = self.density if density_override is None else float(density_override)
         units = h.shape[-1] if len(h.shape) > 0 else 1
         if self.reactivity > 0.0:
-            tokens = int(np.prod(h.shape)) // units
-            check_reactivity(
-                self.reactivity, tokens, self.reactivity_limit, "EnergyDynamics", warn=not self._reactivity_warned
-            )
-            self._reactivity_warned = self._reactivity_warned or self.reactivity * tokens > REACTIVITY_TOKENS_WARN
+            check_reactivity(self.reactivity, self.reactivity_limit, "EnergyDynamics", warn=not self._reactivity_warned)
+            self._reactivity_warned = self._reactivity_warned or self.reactivity > REACTIVITY_WARN
         if self.unit_precision > 0.0 and (self.unit_rate is None or self.unit_rate.shape != (units,)):
             self.unit_rate = np.full((units,), density, dtype=np.float32)  # start at the target
 
